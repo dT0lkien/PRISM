@@ -266,11 +266,14 @@ function scheduleSubscriptionUpdates(): void {
       if (now < due) continue
       try {
         const { nodes: fresh, userInfo } = await fetchSubscription(s.url, s.id)
-        const { nodes } = mergeSubscriptionNodes(store.get().nodes, fresh, s.id)
+        const d = store.get()
+        const { nodes } = mergeSubscriptionNodes(d.nodes, fresh, s.id)
         s.updatedAt = now
         s.userInfo = userInfo
         s.lastError = undefined
-        store.patch({ nodes })
+        // активный сервер мог исчезнуть из подписки — не оставляем висячий id, как в ручном обновлении
+        const activeGone = !nodes.some((n) => n.id === d.activeNodeId)
+        store.patch({ nodes, activeNodeId: activeGone ? nodes[0]?.id : d.activeNodeId })
         win?.webContents.send('evt:snapshot', snapshot())
       } catch (e: any) {
         s.lastError = String(e.message ?? e)

@@ -103,10 +103,7 @@ export const useStore = create<State>((set, get) => ({
     set({ info, snap: info.snapshot, core: info.state, totals: info.snapshot.totals, ready: true })
     applyTheme(info.snapshot.settings)
 
-    api.events.onState((s) => {
-      const was = get().core.status
-      set({ core: s })
-    })
+    api.events.onState((s) => set({ core: s }))
     api.events.onSnapshot((s) => {
       set({ snap: s })
       applyTheme(s.settings)

@@ -12,6 +12,7 @@ import { connect } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { domainToASCII } from 'node:url'
 import { randomBytes } from 'node:crypto'
+import { net } from 'electron'
 import type { ZapretCheckStatus } from '@shared/types'
 
 export type TlsPin = 'auto' | '1.2' | '1.3'
@@ -48,14 +49,14 @@ function connectTimeout(req: http.ClientRequest, ms: number, onTimeout: () => vo
   })
 }
 
-/** Ошибка сети — словами, которые что-то говорят человеку */
-function reason(e: NodeJS.ErrnoException): string {
+/** Ошибка сети — словами, которые что-то говорят человеку. Коды приходят и от Node (ECONNRESET), и от Chromium (net::ERR_*) */
+function reason(e: { code?: string; message?: string }): string {
   const code = String(e?.code ?? '')
-  if (/ECONNRESET|EPIPE/.test(code)) return 'сброс соединения'
-  if (/ECONNREFUSED/.test(code)) return 'соединение отклонено'
-  if (/ENOTFOUND|EAI_AGAIN/.test(code)) return 'адрес не найден'
-  if (/ETIMEDOUT/.test(code)) return 'таймаут'
-  if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ALTNAME|DEPTH_ZERO/.test(code)) return 'подменённый сертификат'
+  if (/ECONNRESET|EPIPE|ERR_CONNECTION_RESET/.test(code)) return 'сброс соединения'
+  if (/ECONNREFUSED|ERR_CONNECTION_REFUSED|ERR_PROXY_CONNECTION_FAILED/.test(code)) return 'соединение отклонено'
+  if (/ENOTFOUND|EAI_AGAIN|ERR_NAME_NOT_RESOLVED/.test(code)) return 'адрес не найден'
+  if (/ETIMEDOUT|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/.test(code)) return 'таймаут'
+  if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ALTNAME|DEPTH_ZERO|ERR_CERT|ERR_SSL/.test(code)) return 'подменённый сертификат'
   return code || String(e?.message ?? 'ошибка')
 }
 
@@ -333,20 +334,34 @@ export async function pool<T, R>(items: T[], n: number, fn: (item: T) => Promise
   return out
 }
 
-/** Скачать с ограничением по времени и размеру */
+/* Скачать с ограничением по времени и размеру.
+   В main-процессе идёт через net.fetch — он, в отличие от node-fetch,
+   видит системный прокси (а включённый Prism проксирует GitHub через VPN,
+   куда у многих без него просто не пройти). Если сети нет вообще, undici
+   прячет настоящую причину за «fetch failed» — поднимаем её из cause,
+   иначе пользователю нечем ответить на вопрос «что не так». */
 export async function fetchBuffer(
   url: string,
   opts: { timeoutMs?: number; maxBytes?: number; headers?: Record<string, string> } = {}
 ): Promise<Buffer> {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 20000)
+  const host = new URL(url).hostname
   try {
-    const res = await fetch(url, {
-      redirect: 'follow',
-      signal: ctl.signal,
-      headers: { 'user-agent': 'Prism', 'cache-control': 'no-cache', ...opts.headers }
-    })
-    if (!res.ok) throw new Error(`${new URL(url).hostname} ответил ${res.status}`)
+    const doFetch = (typeof net?.fetch === 'function' ? net.fetch : fetch) as typeof globalThis.fetch
+    let res: Response
+    try {
+      res = await doFetch(url, {
+        redirect: 'follow',
+        signal: ctl.signal,
+        headers: { 'user-agent': 'Prism', 'cache-control': 'no-cache', ...opts.headers }
+      })
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') throw new Error(`${host} не ответил вовремя`)
+      // undici прячет настоящую причину в cause — разворачиваем её словами
+      throw new Error(`${host}: ${fetchReason(e)}`)
+    }
+    if (!res.ok) throw new Error(`${host} ответил ${res.status}`)
     const max = opts.maxBytes ?? 32 * 1024 * 1024
     const len = Number(res.headers.get('content-length') ?? 0)
     if (len > max) throw new Error('Файл слишком большой')
@@ -365,14 +380,44 @@ export async function fetchBuffer(
         if (read > max) throw new Error('Файл слишком большой')
         chunks.push(Buffer.from(value))
       }
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') throw new Error(`${host} оборвал ответ вовремя`)
+      throw e
     } finally {
       await reader.cancel().catch(() => {})
     }
     return Buffer.concat(chunks)
-  } catch (e) {
-    if ((e as Error).name === 'AbortError') throw new Error(`${new URL(url).hostname} не ответил вовремя`)
-    throw e
   } finally {
     clearTimeout(timer)
   }
+}
+
+/** Настоящая причина сетевого провала: undici прячет её в cause, Chromium — в net::ERR_* */
+export function fetchReason(e: unknown): string {
+  const err = e as (NodeJS.ErrnoException & { cause?: unknown }) | undefined
+  let cur: unknown = err?.cause
+  for (let depth = 0; cur && depth < 3; depth++) {
+    const c = cur as NodeJS.ErrnoException & { cause?: unknown }
+    if (c.code || /ECONN|ENOTFOUND|ETIMEDOUT|CERT|ERR_/i.test(String(c.message ?? ''))) {
+      const chromium = String(c.message ?? '').match(/ERR_[A-Z_]+/)?.[0]
+      return reason({ code: c.code ?? chromium, message: c.message })
+    }
+    cur = c.cause
+  }
+  const chromium = String(err?.message ?? '').match(/net::(ERR_[A-Z_]+)/)?.[1]
+  if (chromium) return reason({ code: chromium, message: '' })
+  return reason(err ?? {})
+}
+
+/** Несколько адресов по порядку: первый живой побеждает — ошибки собранного GitHub достают не всех */
+export async function fetchFirst(urls: string[], opts: { timeoutMs?: number; maxBytes?: number; headers?: Record<string, string> } = {}): Promise<Buffer> {
+  const errors: string[] = []
+  for (const u of urls) {
+    try {
+      return await fetchBuffer(u, opts)
+    } catch (e) {
+      errors.push(String((e as Error).message ?? e))
+    }
+  }
+  throw new Error(errors[0] ?? 'не удалось скачать')
 }

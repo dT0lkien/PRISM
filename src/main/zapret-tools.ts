@@ -7,8 +7,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { ZapretCheck, ZapretHostsInfo } from '@shared/types'
 import {
-  ZAPRET_HOSTS_URL,
-  ZAPRET_IPSET_URL,
+  ZAPRET_HOSTS_URLS,
+  ZAPRET_IPSET_URLS,
   ZAPRET_REPO_URL,
   hostsAllowed,
   hostsEntries,
@@ -19,7 +19,7 @@ import {
   removeHostsBlock
 } from '@shared/zapret'
 import { PS_UTF8, psUtf8 } from './win'
-import { fetchBuffer } from './zapret-net'
+import { fetchFirst } from './zapret-net'
 
 const exec = promisify(execFile)
 const run = (cmd: string, args: string[], timeout = 20000) => exec(cmd, args, { windowsHide: true, timeout })
@@ -63,7 +63,7 @@ $facts = @{
   vpn = @(Find 'VPN')
   doh = $doh
   hostsYoutube = [bool]($hosts -match 'youtube\.com|youtu\.be')
-  winws = @(Get-Process -Name winws).Count
+  winws = @(Get-Process -Name winws,winws2 -ErrorAction SilentlyContinue).Count
   windivert = [string]$wd.State
   conflicts = @('GoodbyeDPI', 'discordfix_zapret', 'winws1', 'winws2' | Where-Object { Get-Service -Name $_ })
   onedrive = [string]$env:OneDrive
@@ -162,7 +162,13 @@ export async function runDiagnostics(opts: { root: string; packDir?: string; loc
   }
 
   if (opts.packDir) {
-    const missing = ['winws.exe', 'WinDivert.dll', 'WinDivert64.sys', 'cygwin1.dll'].filter((n) => !existsSync(join(opts.packDir!, 'bin', n)))
+    // 2.x зовёт себя winws2.exe; отсутствие любого из двух — не поломка, отсутствие обоих — да
+    const bin = join(opts.packDir, 'bin')
+    const exe = ['winws.exe', 'winws2.exe'].find((n) => existsSync(join(bin, n)))
+    const missing = exe
+      ? ['WinDivert.dll', 'WinDivert64.sys', 'cygwin1.dll'].filter((n) => !existsSync(join(bin, n)))
+      : ['winws.exe или winws2.exe']
+    if (exe === 'winws2.exe' && !existsSync(join(opts.packDir, 'lua', 'blobs.lua'))) missing.push('lua\\blobs.lua')
     add(
       missing.length
         ? {
@@ -171,7 +177,7 @@ export async function runDiagnostics(opts: { root: string; packDir?: string; loc
             title: `Не хватает файлов сборки: ${missing.join(', ')}`,
             detail: 'Скорее всего, их убрал в карантин антивирус. Добавьте каталог zapret в исключения и переустановите сборку.'
           }
-        : { id: 'files', level: 'ok', title: 'Файлы WinDivert и winws.exe на месте' }
+        : { id: 'files', level: 'ok', title: 'Файлы WinDivert и winws на месте' }
     )
   }
 
@@ -314,7 +320,7 @@ let hostsCache: { at: number; entries: string[]; skipped: number } | null = null
 
 async function remoteHosts(): Promise<{ entries: string[]; skipped: number }> {
   if (hostsCache && Date.now() - hostsCache.at < 5 * 60_000) return hostsCache
-  const text = (await fetchBuffer(`${ZAPRET_HOSTS_URL}?t=${Date.now()}`, { maxBytes: 256 * 1024 })).toString('utf8')
+  const text = (await fetchFirst(ZAPRET_HOSTS_URLS.map((u) => `${u}${u.includes('?') ? '&' : '?'}t=${Date.now()}`), { maxBytes: 256 * 1024 })).toString('utf8')
   const all = hostsEntries(text)
   // В системный hosts уезжают только пары «адрес имя» — ничего похожего на что-то ещё
   if (!all.length || all.length > 1000 || all.some((l) => !/^[0-9a-f.:]+\s+[a-z0-9.\-]+$/i.test(l))) {
@@ -365,7 +371,7 @@ export async function hostsRemove(): Promise<ZapretHostsInfo> {
 
 /** Свежий ipset-all.txt из репозитория сборки. Возвращает число подсетей */
 export async function downloadIpset(dest: string): Promise<number> {
-  const text = (await fetchBuffer(`${ZAPRET_IPSET_URL}?t=${Date.now()}`, { maxBytes: 16 * 1024 * 1024 })).toString('utf8')
+  const text = (await fetchFirst(ZAPRET_IPSET_URLS.map((u) => `${u}?t=${Date.now()}`), { maxBytes: 16 * 1024 * 1024 })).toString('utf8')
   const lines = listLines(text)
   const valid = lines.filter(isIpLine)
   if (valid.length < 100 || valid.length < lines.length * 0.98) {

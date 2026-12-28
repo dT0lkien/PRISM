@@ -1,10 +1,11 @@
 /* Zapret: чистая логика без Electron и файловой системы.
 
    Сборка Flowseal описывает стратегии bat-файлами: в каждом одна длинная
-   команда `start … winws.exe <аргументы>` с переменными %BIN%, %LISTS% и
-   %GameFilter*%. Prism не запускает эти файлы через cmd — он разбирает
-   команду, подставляет свои пути и сам стартует winws.exe. Так не нужен
-   service.bat, который правит файлы сборки на месте, и не нужна консоль. */
+   команда `start … winws.exe <аргументы>` (в сборке 2.x — winws2.exe)
+   с переменными %BIN%, %LISTS%, %LUA%, %GameFilter*% и %YoutubeWS*%.
+   Prism не запускает эти файлы через cmd — он разбирает команду, подставляет
+   свои пути и сам стартует winws. Так не нужен service.bat, который правит
+   файлы сборки на месте, и не нужна консоль. */
 
 import type {
   ZapretConfig,
@@ -14,15 +15,25 @@ import type {
   ZapretServiceStatus,
   ZapretStrategyResult,
   ZapretTestKind,
-  ZapretTestProgress
+  ZapretTestProgress,
+  ZapretYoutubeWs
 } from './types'
 
 export const ZAPRET_REPO = 'Flowseal/zapret-discord-youtube'
 export const ZAPRET_REPO_URL = `https://github.com/${ZAPRET_REPO}`
 const RAW = `https://raw.githubusercontent.com/${ZAPRET_REPO}/refs/heads/main/.service`
-export const ZAPRET_IPSET_URL = `${RAW}/ipset-service.txt`
-export const ZAPRET_HOSTS_URL = `${RAW}/hosts`
+const JSD = `https://cdn.jsdelivr.net/gh/${ZAPRET_REPO}@main/.service`
+/** Файлы репозитория: сначала raw, затем jsDelivr — в РФ первый регулярно недоступен */
+export const ZAPRET_IPSET_URLS = [`${RAW}/ipset-service.txt`, `${JSD}/ipset-service.txt`]
+export const ZAPRET_HOSTS_URLS = [`${RAW}/hosts`, `${JSD}/hosts`]
+/** version.txt — тот же источник, что у check_updates в самой сборке */
+export const ZAPRET_VERSION_URLS = [`${RAW}/version.txt`, `${JSD}/version.txt`]
 export const ZAPRET_RELEASE_API = `https://api.github.com/repos/${ZAPRET_REPO}/releases/latest`
+/** Имя архива в релизе фиксировано с 1.x — можно собрать адрес, не спрашивая API */
+export const releaseZipUrl = (version: string): string =>
+  `https://github.com/${ZAPRET_REPO}/releases/download/${version}/zapret-discord-youtube-${version}.zip`
+/** Ускорители GitHub: когда github.com целиком лежит, архив тянут через них */
+export const GITHUB_ACCELERATORS = ['https://gh-proxy.com/', 'https://ghfast.top/']
 /** Набор DPI-чекеров hyperion-cs/dpi-checkers — тот же, что берёт утилита тестов сборки */
 export const ZAPRET_DPI_SUITE_URL = 'https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/suite.v2.json'
 
@@ -42,6 +53,8 @@ export const DEFAULT_ZAPRET: ZapretConfig = {
   fakeGame: '',
   extraDomains: true,
   telegramMode: 'multisplit',
+  /* Как в сборке 2.x по умолчанию: YouTube-загрузки идут отдельным Lua-профилем */
+  youtubeWs: 'ws-disorder',
   testOwnDomains: true,
   autoStart: false,
   checkUpdates: true,
@@ -73,25 +86,46 @@ export const TELEGRAM_CIDRS = [
   '2001:67c:4e8::/48', '2001:b28:f23c::/48', '2a0a:f280::/32'
 ]
 
-/** Перед общими профилями: MTProto не содержит HTTP Host / TLS SNI.
- * Не зависит от Game Filter и ipset-all. Исключения пользователя соблюдаются. */
-export function withTelegramProfile(args: string[], mode: ZapretConfig['telegramMode'], lists: string): string[] {
+/**
+ * Перед общими профилями: MTProto не содержит HTTP Host / TLS SNI.
+ * Не зависит от Game Filter и ipset-all. Исключения пользователя соблюдаются.
+ *
+ * Сборка 2.x сидит на ядре zapret2: там нет ни --wf-tcp= (только -out/-in),
+ * ни --dpi-desync (приёмы зовутся через --lua-desync), поэтому профиль
+ * собирается в двух диалектах.
+ */
+export function withTelegramProfile(args: string[], mode: ZapretConfig['telegramMode'], lists: string, v2 = false): string[] {
   if (!mode || mode === 'off') return args
-  const capture = args.filter((a) => a.startsWith('--wf-')).map((a) =>
-    a.startsWith('--wf-tcp=') ? `${a},80,443,5222` : a)
-  if (!capture.some((a) => a.startsWith('--wf-tcp='))) capture.push('--wf-tcp=80,443,5222')
-  return [
-    ...capture,
-    '--filter-tcp=80,443,5222', `--ipset=${lists}ipset-telegram.txt`,
-    `--ipset-exclude=${lists}ipset-exclude.txt`, `--ipset-exclude=${lists}ipset-exclude-user.txt`,
-    `--dpi-desync=${mode}`, '--dpi-desync-any-protocol=1',
-    '--dpi-desync-split-pos=1', '--dpi-desync-cutoff=n4', '--new',
-    ...args.filter((a) => !a.startsWith('--wf-'))
-  ]
+  const isTcp = (a: string): boolean => a.startsWith('--wf-tcp=') || (v2 && a.startsWith('--wf-tcp-out='))
+  const capture = args.filter((a) => a.startsWith('--wf-')).map((a) => (isTcp(a) ? `${a},80,443,5222` : a))
+  if (!capture.some((a) => a.startsWith('--wf-tcp'))) capture.push(v2 ? '--wf-tcp-out=80,443,5222' : '--wf-tcp=80,443,5222')
+  const profile = v2
+    ? [
+        '--name=Telegram MTProto',
+        '--filter-tcp=80,443,5222',
+        `--ipset=${lists}ipset-telegram.txt`,
+        `--ipset-exclude=${lists}ipset-exclude.txt`,
+        `--ipset-exclude=${lists}ipset-exclude-user.txt`,
+        '--payload=all',
+        `--lua-desync=${mode}:pos=1`
+      ]
+    : [
+        `--filter-tcp=80,443,5222`,
+        `--ipset=${lists}ipset-telegram.txt`,
+        `--ipset-exclude=${lists}ipset-exclude.txt`,
+        `--ipset-exclude=${lists}ipset-exclude-user.txt`,
+        `--dpi-desync=${mode}`,
+        '--dpi-desync-any-protocol=1',
+        '--dpi-desync-split-pos=1',
+        '--dpi-desync-cutoff=n4'
+      ]
+  return [...capture, ...profile, '--new', ...args.filter((a) => !a.startsWith('--wf-'))]
 }
 
 export const GAME_FILTERS: readonly ZapretGameFilter[] = ['off', 'all', 'tcp', 'udp']
 export const IPSET_MODES: readonly ZapretIpsetMode[] = ['none', 'loaded', 'any']
+/** Режимы профиля YouTube WS из сборки 2.x: дробят загрузки googlevideo на мелкие пакеты */
+export const YOUTUBE_WS_MODES: readonly ZapretYoutubeWs[] = ['off', 'ws-fake', 'ws-disorder', 'ws-disorder2']
 
 /* ─────────────────────────── стратегии ─────────────────────────── */
 
@@ -107,19 +141,24 @@ export function compareStrategies(a: string, b: string): number {
 }
 
 /**
- * Достаёт аргументы winws.exe из bat-файла стратегии.
+ * Достаёт аргументы winws.exe/winws2.exe из bat-файла стратегии.
  * Возвращает argv так, как его увидит winws: кавычки сняты, `^` раскрыт,
  * переменные вида %BIN% оставлены — их подставляет expandStrategy.
+ *
+ * Пустые строки внутри команды — часть формата сборки 2.x: service.bat
+ * читает продолжения через `for /f`, который пустые строки пропускает.
+ * Команда кончается на первой непустой строке без `^` на конце.
  */
 export function parseStrategy(text: string): string[] | null {
   const lines = text.replace(/\r/g, '').split('\n')
-  const start = lines.findIndex((l) => /winws\.exe/i.test(l))
+  const start = lines.findIndex((l) => /winws2?\.exe/i.test(l))
   if (start < 0) return null
 
   // Команда продолжается на следующей строке, если строка кончается на ^
   let cmd = ''
   for (let i = start; i < lines.length; i++) {
     const l = lines[i].trimEnd()
+    if (!l.trim()) continue // пустые строки сборки внутри команды — не её конец
     if (l.endsWith('^') && !l.endsWith('^^')) {
       cmd += `${l.slice(0, -1)} `
       continue
@@ -128,7 +167,7 @@ export function parseStrategy(text: string): string[] | null {
     break
   }
 
-  const m = /winws\.exe"?/i.exec(cmd)
+  const m = /winws2?\.exe"?/i.exec(cmd)
   if (!m) return null
   return tokenizeCmd(cmd.slice(m.index + m[0].length))
 }
@@ -174,6 +213,9 @@ export function summarizeStrategy(args: string[]): string {
       for (const a of section) {
         const d = a.match(/^--dpi-desync=(.+)$/)
         if (d) d[1].split(',').forEach((x) => desync.add(x))
+        // Сборка 2.x: приёмы уехали в --lua-desync=<функция>:<параметры>
+        const l = a.match(/^--lua-desync=([\w.\-]+)/)
+        if (l) desync.add(l[1])
         const f = a.match(/^--dpi-desync-fooling=(.+)$/)
         if (f) f[1].split(',').forEach((x) => fooling.add(x))
       }
@@ -195,9 +237,103 @@ export interface ExpandContext {
   /** Каталог с рабочими списками, с разделителем на конце */
   lists: string
   gameFilter: ZapretGameFilter
+  /** Каталог lua сборки 2.x, с разделителем на конце; в 1.x переменная %LUA% не встречается */
+  lua?: string
+  /** Режим профиля YouTube WS (сборка 2.x); пусто — выключен */
+  youtubeWs?: ZapretYoutubeWs
   /** Имена .bin для ACTIVE_DISCORD_UDP.bin / ACTIVE_GAME_UDP.bin; пусто — оставить как в сборке */
   fakeDiscord?: string
   fakeGame?: string
+  /** Сборка 2.x: имя файла без расширения → имя blob в lua/blobs.lua, им подменяют активные фейки */
+  blobs?: Record<string, string>
+}
+
+/** Аргументы профиля YouTube WS — те же, что собирает load_youtube_ws в service.bat сборки 2.x */
+export function youtubeWsArgs(mode: ZapretYoutubeWs | undefined, lua: string): { options: string[]; profile: string[] } {
+  if (!mode || mode === 'off') return { options: [], profile: [] }
+  const actions: Record<Exclude<ZapretYoutubeWs, 'off'>, string[]> = {
+    'ws-fake': [
+      '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5',
+      '--lua-desync=multidisorder:pos=1,midsld:ip_id=zero'
+    ],
+    'ws-disorder': ['--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero'],
+    'ws-disorder2': ['--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero']
+  }
+  const options = [
+    '--wf-tcp-empty=1',
+    '--ipcache-hostname=1',
+    `--lua-init=@${lua}wssize-compensate.lua`,
+    `--lua-init=@${lua}wssize-retry.lua`
+  ]
+  if (mode === 'ws-fake') options.push('--blob=gz:0x00000000')
+  const profile = [
+    '--name=GooglevideoWS',
+    '--filter-tcp=443',
+    '--hostlist-domains=googlevideo.com',
+    '--payload=all',
+    '--in-range=-s1',
+    '--lua-desync=wssize_first_retry',
+    '--lua-desync=wssize_compensate',
+    '--in-range=x',
+    '--lua-desync=wssize:wsize=1:scale=1',
+    '--payload=tls_client_hello',
+    ...actions[mode],
+    '--new'
+  ]
+  return { options, profile }
+}
+
+/** Сборка 2.x подменяет фейки именем blob, а не путём к файлу: blob=ACTIVE_DISCORD → blob=<имя из blobs.lua> */
+const swapBlob = (v: string, active: string, file: string, blobs?: Record<string, string>): string => {
+  const name = blobs?.[file]
+  return name ? v.replace(new RegExp(`(blob=)${active}(?![\\w.])`, 'g'), `$1${name}`) : v
+}
+
+/**
+ * Подставляет пути и порты в аргументы стратегии. Бросает ошибку, если
+ * осталась непонятная переменная или аргумент нельзя безопасно передать:
+ * тот же argv уезжает в командную строку службы Windows.
+ *
+ * %YoutubeWSOptions% и %YoutubeWSProfile% — по одному токену, а разворачиваются
+ * в несколько аргументов (в cmd их раскрывает сама сборка), поэтому с flatten.
+ */
+export function expandStrategy(args: string[], ctx: ExpandContext): string[] {
+  const ports = gameFilterPorts(ctx.gameFilter)
+  const ws = youtubeWsArgs(ctx.youtubeWs, ctx.lua ?? '')
+  const vars: Record<string, string> = {
+    BIN: ctx.bin,
+    LISTS: ctx.lists,
+    GameFilter: ports.any,
+    GameFilterTCP: ports.tcp,
+    GameFilterUDP: ports.udp
+  }
+  if (ctx.lua) vars.LUA = ctx.lua
+  const out: string[] = []
+  for (const a of args) {
+    if (a === '%YoutubeWSOptions%') {
+      out.push(...ws.options)
+      continue
+    }
+    if (a === '%YoutubeWSProfile%') {
+      out.push(...ws.profile)
+      continue
+    }
+    let v = a.replace(/%(\w+)%/g, (whole, name: string) => {
+      if (!(name in vars)) throw new Error(`Стратегия использует неизвестную переменную ${whole}`)
+      return vars[name]
+    })
+    if (ctx.fakeDiscord) {
+      v = v.split('ACTIVE_DISCORD_UDP.bin').join(`${ctx.fakeDiscord}.bin`)
+      v = swapBlob(v, 'ACTIVE_DISCORD', ctx.fakeDiscord, ctx.blobs)
+    }
+    if (ctx.fakeGame) {
+      v = v.split('ACTIVE_GAME_UDP.bin').join(`${ctx.fakeGame}.bin`)
+      v = swapBlob(v, 'ACTIVE_GAME', ctx.fakeGame, ctx.blobs)
+    }
+    if (/["\r\n\0]/.test(v) || v.includes('%')) throw new Error(`Недопустимый аргумент стратегии: ${a}`)
+    out.push(v)
+  }
+  return out
 }
 
 /** Порты фильтра игр. «12» — так сборка выключает секцию: на этот порт никто не ходит */
@@ -214,32 +350,6 @@ export function gameFilterPorts(mode: ZapretGameFilter): { any: string; tcp: str
     default:
       return { any: off, tcp: off, udp: off }
   }
-}
-
-/**
- * Подставляет пути и порты в аргументы стратегии. Бросает ошибку, если
- * осталась непонятная переменная или аргумент нельзя безопасно передать:
- * тот же argv уезжает в командную строку службы Windows.
- */
-export function expandStrategy(args: string[], ctx: ExpandContext): string[] {
-  const ports = gameFilterPorts(ctx.gameFilter)
-  const vars: Record<string, string> = {
-    BIN: ctx.bin,
-    LISTS: ctx.lists,
-    GameFilter: ports.any,
-    GameFilterTCP: ports.tcp,
-    GameFilterUDP: ports.udp
-  }
-  return args.map((a) => {
-    let v = a.replace(/%(\w+)%/g, (whole, name: string) => {
-      if (!(name in vars)) throw new Error(`Стратегия использует неизвестную переменную ${whole}`)
-      return vars[name]
-    })
-    if (ctx.fakeDiscord) v = v.split('ACTIVE_DISCORD_UDP.bin').join(`${ctx.fakeDiscord}.bin`)
-    if (ctx.fakeGame) v = v.split('ACTIVE_GAME_UDP.bin').join(`${ctx.fakeGame}.bin`)
-    if (/["\r\n\0]/.test(v) || v.includes('%')) throw new Error(`Недопустимый аргумент стратегии: ${a}`)
-    return v
-  })
 }
 
 /**

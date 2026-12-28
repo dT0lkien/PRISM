@@ -271,6 +271,8 @@ export interface DetectedApp {
 export type ZapretGameFilter = 'off' | 'all' | 'tcp' | 'udp'
 /** Кого ловит ipset: none — никого, loaded — адреса из списка, any — любой IP */
 export type ZapretIpsetMode = 'none' | 'loaded' | 'any'
+/** Профиль YouTube WS из сборки 2.x: дробит загрузки googlevideo на мелкие пакеты */
+export type ZapretYoutubeWs = 'off' | 'ws-fake' | 'ws-disorder' | 'ws-disorder2'
 
 /** Свои списки пользователя — то, что в сборке лежит в *-user.txt */
 export interface ZapretLists {
@@ -297,6 +299,8 @@ export interface ZapretConfig {
   extraDomains: boolean
   /** Отдельный профиль MTProto по IP-сетям Telegram */
   telegramMode: 'off' | 'multisplit' | 'multidisorder'
+  /** Профиль YouTube WS — сборка 2.x; в 1.x настройка не участвует */
+  youtubeWs: ZapretYoutubeWs
   /** Проверять в тесте стратегий и свои домены — с длинным списком тест идёт дольше, тогда выключают */
   testOwnDomains: boolean
   /** Поднимать обход при запуске Prism */
@@ -317,6 +321,8 @@ export interface ZapretStrategy {
 
 export interface ZapretPack {
   version: string
+  /** Сборка 2.x: ядро zapret2 (winws2.exe, lua-профили) вместо 1.x (winws.exe) */
+  v2: boolean
   strategies: ZapretStrategy[]
   /** Файлы фейков из bin без расширения, кроме ACTIVE_* */
   fakes: string[]

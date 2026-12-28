@@ -22,6 +22,11 @@ export const nativeImage = {
   createFromPath: () => ({ isEmpty: () => true, resize: () => ({}) })
 }
 
+/* Сетевой слой main-процесса в тестах — обычный node fetch */
+export const net = {
+  fetch: (...args) => globalThis.fetch(...args)
+}
+
 export const BrowserWindow = class {}
 export const ipcMain = { handle: () => {} }
 export const dialog = {}
@@ -29,4 +34,4 @@ export const shell = {}
 export const clipboard = { readText: () => '', writeText: () => {} }
 export const Menu = { buildFromTemplate: () => ({}) }
 export const Tray = class {}
-export default { app, nativeImage, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, Tray }
+export default { app, nativeImage, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, Tray, net }

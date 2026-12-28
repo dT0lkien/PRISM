@@ -414,6 +414,17 @@ function Installed(): JSX.Element {
           </select>
         </Setting>
 
+        {pack.v2 && (
+          <Setting title="YouTube: мелкие пакеты (WS)" hint="Профиль сборки 2.x для загрузок YouTube: дробит ответы googlevideo на короткие пакеты. Чинит «видео крутится, но не грузится» ценой скорости; чем дальше от серверов Google, тем сильнее эффект. В меню сборки — пункт 7.">
+            <select className="select" value={cfg.youtubeWs} onChange={(e) => patchZapret({ youtubeWs: e.target.value as ZapretConfig['youtubeWs'] })}>
+              <option value="ws-disorder">Порядок пакетов (как в сборке)</option>
+              <option value="ws-disorder2">Порядок пакетов (расширенный)</option>
+              <option value="ws-fake">Подмена пакетов + порядок</option>
+              <option value="off">Выключен</option>
+            </select>
+          </Setting>
+        )}
+
         <Setting title="Фейк для голоса Discord" hint="Каким пакетом притворяется голосовой трафик Discord. Если голос не подключается — попробуйте другой.">
           <select className="select zap-fake" value={cfg.fakeDiscord} onChange={(e) => patchZapret({ fakeDiscord: e.target.value })}>
             <option value="">{fakeHint(pack.defaultFakeDiscord)}</option>
@@ -551,7 +562,7 @@ function StatusCard(): JSX.Element {
     badge = 'error'
     icon = <AlertTriangle size={18} />
     title = 'Обход не работает'
-    sub = z.error ?? 'winws.exe остановился'
+    sub = z.error ?? 'winws остановился'
   }
 
   const tunOn = core.status === 'running' && core.captureMode === 'tun'

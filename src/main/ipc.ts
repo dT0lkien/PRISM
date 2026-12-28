@@ -8,7 +8,7 @@ import type { AppRule, ConnectionItem, RoutingRule, Settings, Subscription, Zapr
 import { buildConfig } from '@shared/config-builder'
 import { DEFAULT_ENABLED_PRESETS } from '@shared/defaults'
 import { uid } from '@shared/parsers'
-import { GAME_FILTERS, IPSET_MODES, cleanList } from '@shared/zapret'
+import { GAME_FILTERS, IPSET_MODES, YOUTUBE_WS_MODES, cleanList } from '@shared/zapret'
 import { store, paths } from './store'
 import { core } from './core'
 import { updater } from './updater'
@@ -180,6 +180,7 @@ function cleanZapret(patch: Partial<ZapretConfig>, cur: ZapretConfig): ZapretCon
     if (isStr(v) && (v === '' || pack?.fakes.includes(v))) out[k] = v
   }
   if (['off', 'multisplit', 'multidisorder'].includes(patch.telegramMode ?? '')) out.telegramMode = patch.telegramMode!
+  if ('youtubeWs' in patch) out.youtubeWs = oneOf(patch.youtubeWs, YOUTUBE_WS_MODES, cur.youtubeWs)
   if (typeof patch.extraDomains === 'boolean') out.extraDomains = patch.extraDomains
   if (typeof patch.testOwnDomains === 'boolean') out.testOwnDomains = patch.testOwnDomains
   if (typeof patch.autoStart === 'boolean') out.autoStart = patch.autoStart
@@ -441,7 +442,9 @@ export function registerIpc(): void {
         s.updatedAt = Date.now()
         s.userInfo = userInfo
         s.lastError = undefined
-        store.patch({ nodes })
+        // как в subs:update: активный сервер мог уйти из подписки — переключаемся на первый доступный
+        const activeGone = !nodes.some((n) => n.id === store.get().activeNodeId)
+        store.patch({ nodes, activeNodeId: activeGone ? nodes[0]?.id : store.get().activeNodeId })
       } catch (e: any) {
         s.lastError = String(e.message ?? e)
       }
@@ -608,7 +611,7 @@ export function registerIpc(): void {
     const after = cleanZapret(patch, before)
     store.patch({ zapret: after })
     pushSnapshot()
-    const keys: (keyof ZapretConfig)[] = ['strategy', 'gameFilter', 'ipsetMode', 'fakeDiscord', 'fakeGame', 'lists', 'extraDomains', 'telegramMode']
+    const keys: (keyof ZapretConfig)[] = ['strategy', 'gameFilter', 'ipsetMode', 'fakeDiscord', 'fakeGame', 'lists', 'extraDomains', 'telegramMode', 'youtubeWs']
     if (keys.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))) zapret.scheduleApply()
     return snapshot()
   })

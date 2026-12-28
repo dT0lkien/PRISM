@@ -2,18 +2,18 @@
 
    Что делает этот модуль вместо bat-файлов сборки:
    - ставит сборку с GitHub (со сверкой SHA-256) или из скачанного архива;
-   - сам запускает winws.exe с аргументами стратегии, без cmd и консоли;
+   - сам запускает winws.exe (в сборке 2.x — winws2.exe) с аргументами стратегии, без cmd и консоли;
    - ставит и снимает службу Windows — так же, как service.bat;
    - раскладывает рабочие списки: встроенные, свои и ipset под режим;
    - гоняет тест стратегий и выбирает лучшую.
 
    Где лежит и почему. Всё в %ProgramData%\Prism\zapret, а не в каталоге
    приложения и не в профиле: служба работает от SYSTEM и должна пережить
-   обновление Prism (запущенный winws.exe держит свои файлы, и установщик
-   не смог бы их заменить), а в пути профиля бывает кириллица, на которой
+   обновление Prism (запущенный winws держит свои файлы, и установщик не
+   смог бы их заменить), а в пути профиля бывает кириллица, на которой
    сборка, по её же README, спотыкается. Каталог закрыт на запись всем,
    кроме администраторов и SYSTEM: иначе любой процесс пользователя мог бы
-   подменить winws.exe и получить права SYSTEM при следующем старте службы. */
+   подменить winws и получить права SYSTEM при следующем старте службы. */
 
 import { app } from 'electron'
 import { EventEmitter } from 'node:events'
@@ -49,15 +49,18 @@ import {
   CONTROL_URL,
   DOMAIN_PLACEHOLDER,
   EXTRA_DOMAINS,
+  GITHUB_ACCELERATORS,
   IPSET_PLACEHOLDER,
   ZAPRET_DPI_SUITE_URL,
   TELEGRAM_CIDRS,
   withTelegramProfile,
   ZAPRET_RELEASE_API,
   ZAPRET_REPO,
+  ZAPRET_VERSION_URLS,
   compareStrategies,
   compareVersions,
   expandStrategy,
+  releaseZipUrl,
   TEST_SERVICES,
   TEST_USER_LIMIT,
   type TestService,
@@ -79,7 +82,7 @@ import {
 import { store } from './store'
 import { IS_WIN, PS_UTF8, isElevated, psUtf8 } from './win'
 import { unzip } from './unzip'
-import { CHECKS, dpiCheck, fetchBuffer, loadCheck, pool, siteHost, tcpCheck, mtprotoCheck } from './zapret-net'
+import { CHECKS, dpiCheck, fetchBuffer, fetchFirst, loadCheck, pool, siteHost, tcpCheck, mtprotoCheck } from './zapret-net'
 import { downloadIpset, enableTcpTimestamps } from './zapret-tools'
 
 const exec = promisify(execFile)
@@ -116,9 +119,13 @@ export const zapretPaths = {
 interface Pack extends ZapretPack {
   dir: string
   templates: Map<string, string[]>
+  /** winws.exe в сборке 1.x, winws2.exe в 2.x */
+  exe: string
+  /** Сборка 2.x: имя файла .bin без расширения → имя blob в lua/blobs.lua */
+  blobOf: Record<string, string>
 }
 
-const REQUIRED_BIN = ['winws.exe', 'WinDivert.dll', 'WinDivert64.sys', 'cygwin1.dll']
+const REQUIRED_BIN = ['WinDivert.dll', 'WinDivert64.sys', 'cygwin1.dll']
 const REQUIRED_LISTS = ['list-general.txt', 'list-google.txt', 'list-exclude.txt', 'ipset-exclude.txt']
 
 const sha256 = (buf: Buffer): string => createHash('sha256').update(buf).digest('hex')
@@ -126,14 +133,31 @@ const read = (p: string): string => readFileSync(p, 'utf8')
 const errText = (e: unknown): string => String((e as Error)?.message ?? e)
 const toArr = <T>(v: T | T[] | null | undefined): T[] => (Array.isArray(v) ? v : v == null ? [] : [v])
 
+/** Имена blob из lua/blobs.lua: NAME = "file.bin" → file.bin → NAME */
+function parseBlobs(lua: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const m of lua.matchAll(/^\s*([A-Za-z_]\w*)\s*=\s*"([^"\s]+\.bin)"/gm)) {
+    out[m[2].replace(/\.bin$/i, '')] = m[1]
+  }
+  return out
+}
+
 /** Читает и проверяет установленную сборку. Бросает, если чего-то не хватает */
 function readPack(dir: string): Pack {
   const bin = join(dir, 'bin')
+  // 2.x переименовала бинарь в winws2.exe; обе сборки должны оставаться рабочими
+  const exe = ['winws2.exe', 'winws.exe'].find((f) => existsSync(join(bin, f)))
+  if (!exe) throw new Error('В сборке нет bin\\winws2.exe (ни bin\\winws.exe) — возможно, их удалил антивирус')
   for (const f of REQUIRED_BIN) {
     if (!existsSync(join(bin, f))) throw new Error(`В сборке нет bin\\${f} — возможно, его удалил антивирус`)
   }
   for (const f of REQUIRED_LISTS) {
     if (!existsSync(join(dir, 'lists', f))) throw new Error(`В сборке нет lists\\${f}`)
+  }
+
+  const v2 = exe === 'winws2.exe'
+  if (v2 && !existsSync(join(dir, 'lua', 'blobs.lua'))) {
+    throw new Error('В сборке нет lua\\blobs.lua — переустановите сборку: стратегии 2.x без папки lua не работают')
   }
 
   const templates = new Map<string, string[]>()
@@ -164,6 +188,9 @@ function readPack(dir: string): Pack {
     dir,
     version,
     templates,
+    exe,
+    v2,
+    blobOf: existsSync(join(dir, 'lua', 'blobs.lua')) ? parseBlobs(read(join(dir, 'lua', 'blobs.lua'))) : {},
     strategies: [...templates.keys()]
       .sort(compareStrategies)
       .map((id) => ({ id, label: strategyLabel(id), summary: summarizeStrategy(templates.get(id)!) })),
@@ -194,13 +221,13 @@ function loadedIpset(pack: Pack): string[] {
   return existsSync(backup) ? listLines(read(backup)).filter((l) => l !== IPSET_PLACEHOLDER) : []
 }
 
-/** Почему Windows не дала запустить winws.exe — по-человечески */
+/** Почему Windows не дала запустить winws — по-человечески */
 function spawnMessage(e: NodeJS.ErrnoException): string {
   if (e.code === 'EPERM' || e.code === 'EACCES') {
-    return 'Windows не даёт запустить winws.exe: нет доступа к файлу. Перезапустите Prism от администратора — права на каталог zapret починятся'
+    return 'Windows не даёт запустить winws: нет доступа к файлу. Перезапустите Prism от администратора — права на каталог zapret починятся'
   }
-  if (e.code === 'ENOENT') return 'winws.exe пропал из каталога сборки — скорее всего, его убрал антивирус. Переустановите сборку'
-  return `winws.exe не запускается: ${errText(e)}`
+  if (e.code === 'ENOENT') return 'winws пропал из каталога сборки — скорее всего, его убрал антивирус. Переустановите сборку'
+  return `winws не запускается: ${errText(e)}`
 }
 
 /* ─────────────────────────── каталог ─────────────────────────── */
@@ -311,7 +338,7 @@ $facts = @{
   service = $(if ($s) { @{ state = [string]$s.State; path = [string]$s.PathName; pid = [int]$s.ProcessId } } else { $null })
   strategy = [string]$k
   drivers = @($d | ForEach-Object { @{ name = [string]$_.Name; state = [string]$_.State } })
-  winws = @(Get-CimInstance Win32_Process -Filter "Name='winws.exe'" | ForEach-Object { @{ pid = [int]$_.ProcessId; path = [string]$_.ExecutablePath } })
+  winws = @(Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" | ForEach-Object { @{ pid = [int]$_.ProcessId; path = [string]$_.ExecutablePath } })
 }
 ${PS_UTF8}
 $facts | ConvertTo-Json -Depth 4 -Compress
@@ -362,12 +389,12 @@ try {
   # Stop может вернуть «не запущена» или «не существует». Результат проверяем
   # после удаления, когда все winws отпустили дескрипторы драйвера.
   & $sc stop zapret | Out-Null
-  Get-Process -Name winws -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-Process -Name winws,winws2 -ErrorAction SilentlyContinue | ForEach-Object {
     $process = $_
     try { $process | Stop-Process -Force -ErrorAction Stop }
     catch {
       if (Get-Process -Id $process.Id -ErrorAction SilentlyContinue) {
-        $errors.Add('Не удалось остановить winws.exe: ' + $_.Exception.Message)
+        $errors.Add('Не удалось остановить winws: ' + $_.Exception.Message)
       }
     }
   }
@@ -459,7 +486,7 @@ export class Zapret extends EventEmitter {
     const src = existsSync(zapretPaths.ipset) ? zapretPaths.ipset : p.dir
     const key = `${src}:${existsSync(src) ? statSync(src).mtimeMs : 0}`
     if (this.ipsetCount.key !== key) this.ipsetCount = { key, n: loadedIpset(p).length }
-    const { dir: _dir, templates: _t, ...pub } = p
+    const { dir: _dir, templates: _t, exe: _exe, blobOf: _b, ...pub } = p
     return {
       ...pub,
       lists: { ...pub.lists, ipset: this.ipsetCount.n },
@@ -531,7 +558,7 @@ export class Zapret extends EventEmitter {
     this.pack = null
   }
 
-  /** Состояние службы, драйвера и процессов winws.exe */
+  /** Состояние службы, драйвера и процессов winws (1.x и 2.x) */
   async refresh(): Promise<ZapretState> {
     if (!IS_WIN) {
       this.emitState()
@@ -599,17 +626,20 @@ export class Zapret extends EventEmitter {
     return withTelegramProfile(expandStrategy(tpl, {
       bin: join(pack.dir, 'bin') + sep,
       lists: listsDir + sep,
+      lua: join(pack.dir, 'lua') + sep,
       gameFilter: cfg.gameFilter,
+      youtubeWs: pack.v2 ? cfg.youtubeWs : 'off',
       fakeDiscord: pack.fakes.includes(cfg.fakeDiscord) ? cfg.fakeDiscord : '',
-      fakeGame: pack.fakes.includes(cfg.fakeGame) ? cfg.fakeGame : ''
-    }), cfg.telegramMode, listsDir + sep)
+      fakeGame: pack.fakes.includes(cfg.fakeGame) ? cfg.fakeGame : '',
+      blobs: pack.blobOf
+    }), cfg.telegramMode, listsDir + sep, pack.v2)
   }
 
   private spawnWinws(pack: Pack, args: string[], piped: boolean): ChildProcess {
     const bin = join(pack.dir, 'bin')
     let p: ChildProcess
     try {
-      p = spawn(join(bin, 'winws.exe'), args, {
+      p = spawn(join(bin, pack.exe), args, {
         cwd: bin,
         windowsHide: true,
         stdio: piped ? ['ignore', 'pipe', 'pipe'] : 'ignore'
@@ -619,7 +649,7 @@ export class Zapret extends EventEmitter {
       throw new Error(spawnMessage(e as NodeJS.ErrnoException))
     }
     // Без обработчика ошибка запуска (файл съел антивирус) уронила бы main-процесс
-    p.on('error', (e) => this.log(`winws.exe не запускается: ${errText(e)}`, 'error'))
+    p.on('error', (e) => this.log(`${pack.exe} не запускается: ${errText(e)}`, 'error'))
     return p
   }
 
@@ -658,12 +688,12 @@ export class Zapret extends EventEmitter {
     })
   }
 
-  /** Хвосты после падения Prism: наши winws.exe без родителя. Службу не трогаем */
+  /** Хвосты после падения Prism: наши winws без родителя. Службу не трогаем */
   private async killStrays(): Promise<void> {
     if (!IS_WIN) return
     const keep = [this.servicePid, this.proc?.pid, this.testProc?.pid].filter(Boolean).join(',') || '0'
     await psUtf8(
-      `Get-CimInstance Win32_Process -Filter "Name='winws.exe'" | Where-Object { $_.ExecutablePath -like '${q(zapretPaths.root)}\\*' -and @(${keep}) -notcontains $_.ProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`
+      `Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" | Where-Object { $_.ExecutablePath -like '${q(zapretPaths.root)}\\*' -and @(${keep}) -notcontains $_.ProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`
     )
   }
 
@@ -693,7 +723,7 @@ export class Zapret extends EventEmitter {
       return { ok: false, error: 'Обход уже работает как служба Windows. Чтобы запускать его из Prism, удалите службу.' }
     }
     if (this.state.foreignWinws) {
-      return { ok: false, error: 'Уже запущен другой winws.exe — два обхода мешают друг другу. Остановите его и попробуйте снова.' }
+      return { ok: false, error: 'Уже запущен другой winws — два обхода мешают друг другу. Остановите его и попробуйте снова.' }
     }
 
     this.setState({ status: 'starting', error: undefined, output: [] })
@@ -722,12 +752,12 @@ export class Zapret extends EventEmitter {
         this.proc = null
         if (this.stopping) return
         const last = this.state.output[this.state.output.length - 1]
-        this.log(`winws.exe завершился (код ${code ?? '?'})`, 'error')
+        this.log(`${pack.exe} завершился (код ${code ?? '?'})`, 'error')
         this.setState({
           status: 'error',
           running: undefined,
           since: undefined,
-          error: last ? `winws.exe остановился: ${last}` : `winws.exe остановился (код ${code ?? '?'})`
+          error: last ? `winws остановился: ${last}` : `winws остановился (код ${code ?? '?'})`
         })
       })
 
@@ -736,7 +766,7 @@ export class Zapret extends EventEmitter {
         if (spawnError) throw new Error(spawnMessage(spawnError))
         const out = this.state.output
         const last = out.filter((l) => /error|fail|cannot|could not/i.test(l)).at(-1) ?? out.at(-1)
-        throw new Error(last ? `winws.exe не запустился: ${last}` : 'winws.exe завершился сразу после запуска')
+        throw new Error(last ? `winws не запустился: ${last}` : 'winws завершился сразу после запуска')
       }
       this.setState({ status: 'running', running: id, since: Date.now(), error: undefined })
       this.log(`Обход запущен, стратегия ${strategyLabel(id)}`)
@@ -767,13 +797,13 @@ export class Zapret extends EventEmitter {
     return this.start()
   }
 
-  /** Остановить winws.exe, запущенные не Prism */
+  /** Остановить winws, запущенные не Prism */
   async killForeign(): Promise<void> {
     await this.guard()
     await this.refresh()
     const keep = [this.servicePid, this.proc?.pid].filter(Boolean).join(',') || '0'
     await psUtf8(
-      `Get-CimInstance Win32_Process -Filter "Name='winws.exe'" | Where-Object { @(${keep}) -notcontains $_.ProcessId -and -not ($_.ExecutablePath -like '${q(zapretPaths.root)}\\*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`
+      `Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" | Where-Object { @(${keep}) -notcontains $_.ProcessId -and -not ($_.ExecutablePath -like '${q(zapretPaths.root)}\\*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`
     )
     await this.refresh()
   }
@@ -791,7 +821,8 @@ export class Zapret extends EventEmitter {
     await enableTcpTimestamps()
     this.materialize(zapretPaths.run, pack, cfg)
     const args = this.args(pack, id, cfg, zapretPaths.run)
-    const binPath = `"${join(pack.dir, 'bin', 'winws.exe')}" ${toCommandLine(args)}`
+    // 2.x в service.bat служба ставится с --chdir: lua-скрипты ищут файлы относительно каталога bin
+    const binPath = `"${join(pack.dir, 'bin', pack.exe)}" ${pack.v2 ? '--chdir ' : ''}${toCommandLine(args)}`
     const out = (await psUtf8(INSTALL_SCRIPT, 90000, { PRISM_ZAPRET_BIN: binPath, PRISM_ZAPRET_STRATEGY: id })).trim()
     if (out === 'ERR:STUCK') throw new Error('Старая служба zapret не удаляется — закройте окно «Службы» и попробуйте снова')
     if (out.startsWith('ERR:')) throw new Error(`Не удалось установить службу: ${out.slice(4)}`)
@@ -902,7 +933,7 @@ export class Zapret extends EventEmitter {
       if (parts.some((p) => !SEG.test(p) || p === '.' || p === '..')) continue
       const wanted =
         (parts.length === 1 && /^(general.*|service)\.bat$/i.test(rel)) ||
-        (parts.length === 2 && /^(bin|lists)$/i.test(parts[0])) ||
+        (parts.length === 2 && /^(bin|lists|lua)$/i.test(parts[0])) ||
         /^utils\/targets\.txt$/i.test(rel)
       if (wanted) picked.set(parts.map((p, i) => (i === 0 && parts.length === 2 ? p.toLowerCase() : p)).join('/'), data)
     }
@@ -966,20 +997,43 @@ export class Zapret extends EventEmitter {
     }
   }
 
-  private async latestRelease(): Promise<{ version: string; url: string; digest: string }> {
-    const j = JSON.parse(
-      (await fetchBuffer(ZAPRET_RELEASE_API, { timeoutMs: 15000, maxBytes: 1024 * 1024, headers: { accept: 'application/vnd.github+json' } })).toString('utf8')
-    )
-    const version = String(j.tag_name ?? '').replace(/^v/i, '')
-    const asset = toArr(j.assets).find((a: { name?: string }) => /\.zip$/i.test(a?.name ?? '')) as
-      | { browser_download_url?: string; digest?: string }
-      | undefined
-    if (!version || !asset) throw new Error('В последнем релизе сборки нет zip-архива')
-    const url = String(asset.browser_download_url ?? '')
-    if (!url.startsWith(`https://github.com/${ZAPRET_REPO}/releases/download/`)) throw new Error('Неожиданный адрес архива сборки')
-    const digest = String(asset.digest ?? '').match(/^sha256:([0-9a-f]{64})$/i)?.[1]
-    if (!digest) throw new Error('GitHub не сообщил контрольную сумму архива — скачайте его сами и установите из файла')
-    return { version, url, digest }
+  /**
+   * Где лежит последняя сборка. Сначала официальный GitHub API — он даёт
+   * и SHA-256. Если он недоступен (в РФ api.github.com ложится регулярно,
+   * и сама сборка проверяет версию по raw version.txt), берём версию оттуда
+   * и собираем адрес архива по имени, не менявшемуся с 1.x: сверить
+   * контрольную сумму в этом случае нечем, но архив приходит прямо с github.com.
+   */
+  private async latestRelease(): Promise<{ version: string; url: string; digest?: string }> {
+    let apiError = ''
+    try {
+      const j = JSON.parse(
+        (await fetchBuffer(ZAPRET_RELEASE_API, { timeoutMs: 15000, maxBytes: 1024 * 1024, headers: { accept: 'application/vnd.github+json' } })).toString('utf8')
+      )
+      const version = String(j.tag_name ?? '').replace(/^v/i, '')
+      const asset = toArr(j.assets).find((a: { name?: string }) => /\.zip$/i.test(a?.name ?? '')) as
+        | { browser_download_url?: string; digest?: string }
+        | undefined
+      if (!version || !asset) {
+        apiError = 'В последнем релизе сборки нет zip-архива'
+      } else {
+        const url = String(asset.browser_download_url ?? '')
+        if (!url.startsWith(`https://github.com/${ZAPRET_REPO}/releases/download/`)) throw new Error('Неожиданный адрес архива сборки')
+        const digest = String(asset.digest ?? '').match(/^sha256:([0-9a-f]{64})$/i)?.[1]
+        if (!digest) throw new Error('GitHub не сообщил контрольную сумму архива — скачайте его сами и установите из файла')
+        return { version, url, digest }
+      }
+    } catch (e) {
+      apiError = errText(e)
+    }
+    try {
+      const version = (await fetchFirst(ZAPRET_VERSION_URLS, { timeoutMs: 15000, maxBytes: 4096 })).toString('utf8').trim()
+      if (!/^\d+(\.\d+){1,3}$/.test(version)) throw new Error(`version.txt выглядит странно: ${JSON.stringify(version.slice(0, 40))}`)
+      this.log(`GitHub API недоступен (${apiError}) — версия ${version} взята из raw, контрольную сумму сверить нечем`, 'warn')
+      return { version, url: releaseZipUrl(version) }
+    } catch (e) {
+      throw new Error(`${apiError}; и в обход API не вышло: ${errText(e)}`)
+    }
   }
 
   async checkUpdate(silent = false): Promise<ZapretState> {
@@ -998,15 +1052,26 @@ export class Zapret extends EventEmitter {
     return this.getState()
   }
 
-  /** Скачать последнюю сборку с GitHub, сверить SHA-256 и поставить */
+  /** Скачать последнюю сборку с GitHub (при нужде — через ускорители), сверить SHA-256 и поставить */
   async installLatest(): Promise<void> {
     if (!IS_WIN) throw new Error('Zapret работает только в Windows')
     if (!(await isElevated())) throw new Error('Нужны права администратора — перезапустите Prism от администратора')
     this.setState({ update: { ...this.state.update, installing: true, error: undefined } })
     try {
       const rel = await this.latestRelease()
-      const buf = await fetchBuffer(rel.url, { timeoutMs: 180_000, maxBytes: 64 * 1024 * 1024 })
+      let buf: Buffer | undefined
+      let lastErr = ''
+      for (const u of [rel.url, ...GITHUB_ACCELERATORS.map((m) => m + rel.url)]) {
+        try {
+          buf = await fetchBuffer(u, { timeoutMs: 180_000, maxBytes: 64 * 1024 * 1024 })
+          break
+        } catch (e) {
+          lastErr = errText(e)
+        }
+      }
+      if (!buf) throw new Error(`Сборка не скачалась (${lastErr}) — попробуйте позже или установите из скачанного архива`)
       const version = await this.installZip(buf, rel.digest)
+      if (version !== rel.version) this.log(`В архиве сборка ${version}, ожидалась ${rel.version}`, 'warn')
       this.state.update = { latest: rel.version, checkedAt: Date.now() }
       await this.activate(version)
     } catch (e) {
@@ -1059,7 +1124,7 @@ export class Zapret extends EventEmitter {
     if (this.test?.running) throw new Error('Тест уже идёт')
     const pack = await this.guard()
     await this.refresh()
-    if (this.state.foreignWinws) throw new Error('Запущен сторонний winws.exe — остановите его, иначе результаты будут неверны')
+    if (this.state.foreignWinws) throw new Error('Запущен сторонний winws — остановите его, иначе результаты будут неверны')
     const wanted = new Set(ids)
     const list = [...pack.templates.keys()].filter((id) => !wanted.size || wanted.has(id)).sort(compareStrategies)
     if (!list.length) throw new Error('Не выбрано ни одной стратегии')

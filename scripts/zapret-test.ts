@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createServer as createTcpServer, type AddressInfo } from 'node:net'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { deflateRawSync } from 'node:zlib'
 import {
@@ -21,6 +21,7 @@ import {
   compareStrategies,
   expandStrategy,
   formatReport,
+  GITHUB_ACCELERATORS,
   hostsAllowed,
   hostsStatus,
   ipsetContent,
@@ -39,7 +40,7 @@ import {
   userService,
   userTestDomains
 } from '../src/shared/zapret'
-import { loadCheck, siteHost, mtprotoCheck } from '../src/main/zapret-net'
+import { loadCheck, siteHost, mtprotoCheck, fetchFirst } from '../src/main/zapret-net'
 import { unzip } from '../src/main/unzip'
 import { store } from '../src/main/store'
 import { zapret, zapretPaths } from '../src/main/zapret'
@@ -150,6 +151,46 @@ async function main(): Promise<void> {
   ok('неизвестная переменная — ошибка', throws(() => expandStrategy(['--x=%SECRET%'], ctx)))
   ok('кавычка в аргументе — ошибка', throws(() => expandStrategy(['--x="a"'], ctx)))
   ok('командная строка службы', toCommandLine(['--a=1', '--b=C:\\Program Data\\x.txt']) === '--a=1 "--b=C:\\Program Data\\x.txt"')
+
+  console.log('\n▸ Сборка 2.x: winws2, lua и YouTube WS')
+  // Формат bat сборки 2.x: пустые строки между продолжениями, %LUA%, токены WS-профиля
+  const BAT2 = [
+    '@echo off',
+    'set "BIN=%~dp0bin\\"',
+    'set "LUA=%~dp0lua\\"',
+    'start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^',
+    '',
+    '--lua-init=@"%LUA%blobs.lua" ^',
+    '--new ^',
+    '',
+    '--name="Youtube" --filter-tcp=443 --hostlist="%LISTS%list-google.txt" --lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^',
+    '%YoutubeWSProfile% --lua-desync=multisplit:pos=1:seqovl=681 ^',
+    '--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all',
+    'echo done'
+  ].join('\r\n')
+  const args2 = parseStrategy(BAT2)
+  ok('winws2 тоже находится', !!args2, 'null')
+  ok('пустая строка не обрывает команду', !!args2 && args2.includes('%YoutubeWSProfile%') && !args2.some((a) => a.includes('echo')))
+  ok('кавычки вокруг lua-пути сняты', !!args2 && args2.includes('--lua-init=@%LUA%blobs.lua'))
+  const ctx2 = {
+    bin: 'C:\\Z\\bin\\',
+    lists: 'C:\\Z\\run\\',
+    lua: 'C:\\Z\\lua\\',
+    gameFilter: 'off' as const,
+    youtubeWs: 'ws-disorder' as const,
+    blobs: { quic_initial_www_google_com_2: 'quic_google2' }
+  }
+  const e2 = expandStrategy(args2!, { ...ctx2, fakeDiscord: 'quic_initial_www_google_com_2' })
+  ok('пути lua подставлены', e2.includes('--lua-init=@C:\\Z\\lua\\blobs.lua'))
+  ok('профиль WS разворачивается аргументами', e2.includes('--name=GooglevideoWS') && e2.includes('--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero') && e2.includes('--wf-tcp-empty=1'))
+  ok('fake подменяется именем blob', e2.includes('--lua-desync=fake:blob=quic_google2:repeats=6') && !e2.some((a) => a.includes('ACTIVE_DISCORD')))
+  ok('WS выключен — профиля нет', !expandStrategy(args2!, { ...ctx2, youtubeWs: 'off' }).includes('--name=GooglevideoWS'))
+  ok('ws-fake добавляет blob со сжатием', expandStrategy(args2!, { ...ctx2, youtubeWs: 'ws-fake' }).includes('--blob=gz:0x00000000'))
+  ok('описание 2.x берётся из lua-desync', summarizeStrategy(expandStrategy(args2!, { ...ctx2, youtubeWs: 'off' })) === 'fake + multisplit', summarizeStrategy(expandStrategy(args2!, { ...ctx2, youtubeWs: 'off' })))
+  const tg2 = withTelegramProfile(['--wf-tcp-out=80,443,2053', '--filter-tcp=443'], 'multisplit', 'C:\\lists\\', true)
+  ok('Telegram 2.x дописывается в wf-tcp-out', tg2.includes('--wf-tcp-out=80,443,2053,80,443,5222'))
+  ok('Telegram 2.x говорит на lua-диалекте', tg2.includes('--lua-desync=multisplit:pos=1') && !tg2.some((a) => a.startsWith('--dpi-desync')))
+  ok('без wf-tcp-out профиль добавляет свой', withTelegramProfile(['--filter-tcp=443'], 'multisplit', 'L:\\', true).includes('--wf-tcp-out=80,443,5222'))
 
   console.log('\n▸ Порядок и подписи')
   const order = ['general (ALT10)', 'general', 'general (ALT2)', 'general (ALT)'].sort(compareStrategies)
@@ -370,7 +411,9 @@ async function main(): Promise<void> {
 
   writeFileSync(good, zip(packFiles('9.9.2')))
   await zapret.installFromFile(good)
-  ok('новая версия заменила старую', zapret.getState().pack?.version === '9.9.2' && readdirSync(zapretPaths.packs).join() === '9.9.2', readdirSync(zapretPaths.packs).join())
+  // точного «только 9.9.2» не требуем: на живой машине в packs может лежать рабочая сборка пользователя
+  const packsAfter = readdirSync(zapretPaths.packs)
+  ok('новая версия заменила старую', zapret.getState().pack?.version === '9.9.2' && packsAfter.includes('9.9.2') && !packsAfter.includes('9.9.1'), packsAfter.join(','))
 
   console.log('\n▸ Рабочие списки')
   const run = join(work, 'run')
@@ -403,6 +446,52 @@ async function main(): Promise<void> {
   const argv = internal.args(internal.pack, 'general', cfg, run)
   ok('аргументы ссылаются на рабочие списки', argv.includes(`--hostlist=${join(run, 'list-general.txt')}`))
 
+  /* Тот же путь установки для формата 2.x: winws2.exe и папка lua */
+  console.log('\n▸ Установка сборки 2.x')
+  const packFiles2 = (v: string, extra: Record<string, string> = {}, noLua = false): Record<string, string | Buffer> => {
+    const files: Record<string, string | Buffer> = {
+      [`zapret-discord-youtube-${v}/service.bat`]: `@echo off\r\nset "LOCAL_VERSION=${v}"\r\n`,
+      [`zapret-discord-youtube-${v}/general.bat`]: BAT2,
+      [`zapret-discord-youtube-${v}/bin/winws2.exe`]: 'MZ',
+      [`zapret-discord-youtube-${v}/bin/WinDivert.dll`]: 'x',
+      [`zapret-discord-youtube-${v}/bin/WinDivert64.sys`]: 'x',
+      [`zapret-discord-youtube-${v}/bin/cygwin1.dll`]: 'x',
+      [`zapret-discord-youtube-${v}/bin/stun2.bin`]: 'STUN',
+      [`zapret-discord-youtube-${v}/bin/quic_initial_www_google_com.bin`]: 'QUIC',
+      [`zapret-discord-youtube-${v}/bin/ACTIVE_DISCORD_UDP.bin`]: 'QUIC',
+      [`zapret-discord-youtube-${v}/bin/ACTIVE_GAME_UDP.bin`]: 'STUN',
+      [`zapret-discord-youtube-${v}/lua/blobs.lua`]: 'local blobs = {\n\tACTIVE_DISCORD = "ACTIVE_DISCORD_UDP.bin",\n\tACTIVE_GAME = "ACTIVE_GAME_UDP.bin",\n\tquic_google = "quic_initial_www_google_com.bin",\n\tstun2 = "stun2.bin",\n}\n',
+      [`zapret-discord-youtube-${v}/lua/wssize-retry.lua`]: 'x',
+      [`zapret-discord-youtube-${v}/lists/list-general.txt`]: 'discord.com\r\n',
+      [`zapret-discord-youtube-${v}/lists/list-google.txt`]: 'youtube.com\r\n',
+      [`zapret-discord-youtube-${v}/lists/list-exclude.txt`]: 'ya.ru\r\n',
+      [`zapret-discord-youtube-${v}/lists/ipset-exclude.txt`]: '10.0.0.0/8\r\n',
+      [`zapret-discord-youtube-${v}/lists/ipset-all.txt`]: `${IPSET_PLACEHOLDER}\r\n`
+    }
+    if (noLua) for (const k of Object.keys(files)) if (k.includes('/lua/')) delete files[k]
+    return { ...files, ...extra }
+  }
+  const v2zip = join(work, 'v2.zip')
+  writeFileSync(v2zip, zip(packFiles2('8.8.8')))
+  await zapret.installFromFile(v2zip)
+  s = zapret.getState()
+  ok('сборка 2.x установлена и помечена v2', s.pack?.version === '8.8.8' && s.pack?.v2 === true, s.pack?.version)
+  ok('lua распакована', existsSync(join(zapretPaths.packs, '8.8.8', 'lua', 'blobs.lua')))
+  ok('активный фейк 2.x узнан', s.pack?.defaultFakeDiscord === 'quic_initial_www_google_com', s.pack?.defaultFakeDiscord)
+  let err2 = ''
+  writeFileSync(v2zip, zip(packFiles2('8.8.9', {}, true)))
+  await zapret.installFromFile(v2zip).catch((e: Error) => (err2 = e.message))
+  ok('2.x без папки lua отвергнута', /lua/.test(err2), err2 || 'прошла')
+  let err3 = ''
+  writeFileSync(v2zip, zip({ 'x/service.bat': 'set "LOCAL_VERSION=2.1"', 'x/general.bat': BAT2 }))
+  await zapret.installFromFile(v2zip).catch((e: Error) => (err3 = e.message))
+  ok('без обоих winws — отказ', /winws/.test(err3), err3 || 'прошла')
+
+  const argv2 = internal.args(internal.pack, 'general', { ...DEFAULT_ZAPRET, fakeGame: 'stun2' }, run)
+  ok('аргументы 2.x развёрнуты', argv2.includes(`--lua-init=@${join(zapretPaths.packs, '8.8.8', 'lua', 'blobs.lua')}`) && argv2.includes('--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6'))
+  ok('фейк 2.x подменён по blobs.lua', argv2.some((x) => x.startsWith('--lua-desync=fake:blob=stun2')), argv2.filter((x) => x.includes('blob=')).join(' '))
+  ok('WS 2.x включён по умолчанию', argv2.includes('--name=GooglevideoWS'))
+
   /* ─────────────────────────── настоящий релиз ─────────────────────────── */
 
   console.log('\n▸ Последний релиз Flowseal/zapret-discord-youtube')
@@ -414,7 +503,8 @@ async function main(): Promise<void> {
     if (!api.ok) throw new Error(`GitHub ответил ${api.status}`)
     const rel = (await api.json()) as { tag_name: string; assets: { name: string; browser_download_url: string; digest?: string }[] }
     const asset = rel.assets.find((a) => a.name.endsWith('.zip'))!
-    const buf = Buffer.from(await (await fetch(asset.browser_download_url, { signal: AbortSignal.timeout(120000) })).arrayBuffer())
+    // редирект github.com/…/download → release-assets.githubusercontent.com тоже любят DPI — берём с ускорителей при нужде
+    const buf = await fetchFirst([asset.browser_download_url, ...GITHUB_ACCELERATORS.map((m) => m + asset.browser_download_url)], { timeoutMs: 120000, maxBytes: 64 * 1024 * 1024 })
     const digest = asset.digest?.replace(/^sha256:/, '')
     ok(`контрольная сумма ${rel.tag_name} сходится с GitHub`, !!digest && createHash('sha256').update(buf).digest('hex') === digest)
 
@@ -426,24 +516,30 @@ async function main(): Promise<void> {
     ok('стратегии разобраны', (s.pack?.strategies.length ?? 0) >= 10, `${s.pack?.strategies.length} шт.`)
     ok('у фейков есть активные по умолчанию', !!s.pack?.defaultFakeDiscord && !!s.pack?.defaultFakeGame, `${s.pack?.defaultFakeDiscord}, ${s.pack?.defaultFakeGame}`)
     ok('IPSet не пустой', (s.pack?.lists.ipset ?? 0) > 1000, String(s.pack?.lists.ipset))
+    if (s.pack?.v2) ok('2.x привезла папку lua', existsSync(join(zapretPaths.packs, s.pack.version, 'lua', 'blobs.lua')))
 
     internal.materialize(run, internal.pack, DEFAULT_ZAPRET)
     const broken: string[] = []
+    const binExe = join(zapretPaths.packs, s.pack!.version, 'bin', s.pack!.v2 ? 'winws2.exe' : 'winws.exe')
     for (const st of s.pack!.strategies) {
       for (const gameFilter of ['off', 'all'] as const) {
         try {
           const a = internal.args(internal.pack, st.id, { ...DEFAULT_ZAPRET, gameFilter, fakeDiscord: s.pack!.fakes[0] }, run)
-          // Каждый файл, на который ссылается стратегия, должен существовать
+          // Каждый файл, на который ссылается стратегия, должен существовать ('@' — синтаксис lua-init)
           for (const x of a) {
-            const f = x.match(/=(.+\.(?:bin|txt))$/)?.[1]
+            const f = x.match(/=@?(.+\.(?:bin|txt|lua))$/)?.[1]
             if (f && !existsSync(f)) broken.push(`${st.label}: ${f}`)
           }
           if (a.some((x) => !x.startsWith('--'))) broken.push(`${st.label}: аргумент без --`)
           if (process.platform === 'win32') {
             for (const telegramMode of ['off', 'multisplit', 'multidisorder'] as const) {
               const args = internal.args(internal.pack, st.id, { ...DEFAULT_ZAPRET, gameFilter, telegramMode }, run)
-              const checked = spawnSync(join(zapretPaths.packs, s.pack!.version, 'bin', 'winws.exe'), ['--dry-run', ...args], { timeout: 10000, windowsHide: true, encoding: 'utf8' })
-              if (checked.status !== 0) broken.push(`${st.label}/${telegramMode}: ${checked.error?.message ?? checked.stderr ?? checked.stdout}`)
+              let checked = spawnSync(binExe, ['--dry-run', ...args], { timeout: 10000, windowsHide: true, encoding: 'utf8', cwd: dirname(binExe) })
+              /* 0xC0000142 — Windows не дал инициализировать процесс (бывает при
+                 плотной спалке spawn на CI). Это не про аргументы: пробуем ещё раз */
+              if (checked.status === 0xc0000142 && !checked.stderr && !checked.stdout)
+                checked = spawnSync(binExe, ['--dry-run', ...args], { timeout: 10000, windowsHide: true, encoding: 'utf8', cwd: dirname(binExe) })
+              if (checked.status !== 0) broken.push(`${st.label}/${telegramMode}: ${checked.error?.message ?? checked.stderr ?? checked.stdout ?? `код 0x${(checked.status >>> 0).toString(16)}`}`)
             }
           }
         } catch (e) {
@@ -455,18 +551,17 @@ async function main(): Promise<void> {
 
     if (process.platform === 'win32') {
       /* В 1.6.0 повторная настройка прав оставляла файлы сборки с пустым
-         списком доступа, и winws.exe не запускался даже от администратора */
-      console.log('\n▸ Windows: winws.exe запускается после повторного запуска Prism')
+         списком доступа, и winws не запускался даже от администратора */
+      console.log('\n▸ Windows: winws запускается после повторного запуска Prism')
       const again = spawnSync(process.execPath, [process.argv[1]], {
         env: { ...process.env, ZAPRET_TEST_REOPEN: '1' },
         encoding: 'utf8',
         timeout: 120_000
       })
       ok('повторный запуск прошёл', again.status === 0, `${again.stderr ?? ''}`.trim().split('\n')[0])
-      const exe = join(zapretPaths.packs, s.pack!.version, 'bin', 'winws.exe')
-      const r = spawnSync(exe, ['--help'], { timeout: 3000, windowsHide: true })
+      const r = spawnSync(binExe, ['--help'], { timeout: 3000, windowsHide: true })
       const code = (r.error as NodeJS.ErrnoException | undefined)?.code
-      ok('winws.exe запускается', code !== 'EPERM' && code !== 'EACCES', code ?? 'без ошибок запуска')
+      ok('winws запускается', code !== 'EPERM' && code !== 'EACCES', code ?? 'без ошибок запуска')
     }
   } catch (e) {
     console.log(`  ⚠ пропущено: ${(e as Error).message}`)

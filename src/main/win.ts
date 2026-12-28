@@ -229,6 +229,13 @@ export async function clearSystemProxy(restore?: ProxyState): Promise<void> {
       await exec('reg', ['add', INET_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', restore!.server, '/f'], {
         windowsHide: true
       })
+      /* Bypass тоже был пользовательский — мы его затёрли своим списком.
+         Без возврата адрес, исключённый человеком из прокси, снова поедет через него. */
+      if (restore!.override) {
+        await exec('reg', ['add', INET_KEY, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', restore!.override, '/f'], { windowsHide: true })
+      } else {
+        await exec('reg', ['delete', INET_KEY, '/v', 'ProxyOverride', '/f'], { windowsHide: true }).catch(() => undefined)
+      }
       await exec('reg', ['add', INET_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'], { windowsHide: true })
     } else {
       await exec('reg', ['add', INET_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '0', '/f'], { windowsHide: true })
@@ -434,6 +441,8 @@ export function emergencyCleanupSync(pid: number | undefined, restore?: ProxySta
   const wasOn = restore && /0x1|^1$/.test(restore.enable) && restore.server
   if (wasOn) {
     run('reg', ['add', INET_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', restore!.server, '/f'])
+    if (restore!.override) run('reg', ['add', INET_KEY, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', restore!.override, '/f'])
+    else run('reg', ['delete', INET_KEY, '/v', 'ProxyOverride', '/f'])
     run('reg', ['add', INET_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'])
   } else {
     run('reg', ['add', INET_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '0', '/f'])
